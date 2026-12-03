@@ -20826,6 +20826,14 @@ def ensure_user_security_schema():
             details TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL
         )""")
+        # Additive compatibility migration for databases created by older releases.
+        # Never rebuild or delete this table: preserve all existing audit records.
+        audit_columns = {row[1] for row in con.execute('PRAGMA table_info("admin_audit_log")').fetchall()}
+        if "admin_id" not in audit_columns:
+            con.execute("ALTER TABLE admin_audit_log ADD COLUMN admin_id INTEGER NOT NULL DEFAULT 0")
+            source_admin = next((name for name in ("admin_user_id", "actor_id", "created_by") if name in audit_columns), None)
+            if source_admin:
+                con.execute(f'UPDATE admin_audit_log SET admin_id = COALESCE("{source_admin}", 0)')
         con.execute("CREATE INDEX IF NOT EXISTS idx_admin_audit_target ON admin_audit_log(target_user_id,id DESC)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(id DESC)")
 

@@ -977,9 +977,30 @@ def initialize_ai_database(ai_database_path: str | Path, legacy_shop_database_pa
                 for table in AI_OWNED_TABLES:
                     if _table_exists(source,table): copied[table]=_copy_table(source,target,table)
                 if _table_exists(source,'admin_audit_log'):
-                    rows=source.execute("SELECT id,admin_id,action,target_user_id,details,created_at FROM admin_audit_log WHERE action LIKE 'veltra_ai_%' ORDER BY id").fetchall()
-                    for row in rows:
-                        target.execute('INSERT OR IGNORE INTO veltra_ai_admin_audit(id,admin_user_id,action,target_user_id,details,created_at) VALUES(?,?,?,?,?,?)',(int(row['id']),int(row['admin_id']),str(row['action'] or ''),row['target_user_id'],str(row['details'] or ''),str(row['created_at'] or '')))
+                    # Older shop databases may have an audit table created before
+                    # admin_id was added. Inspect its real schema instead of
+                    # assuming every historical database has the newest columns.
+                    audit_columns = {row[1] for row in source.execute('PRAGMA table_info("admin_audit_log")').fetchall()}
+                    if {'id', 'action'}.issubset(audit_columns):
+                        admin_column = next((name for name in ('admin_id', 'admin_user_id', 'actor_id', 'created_by') if name in audit_columns), None)
+                        optional = {
+                            'target_user_id': 'target_user_id' if 'target_user_id' in audit_columns else 'NULL',
+                            'details': 'details' if 'details' in audit_columns else "''",
+                            'created_at': 'created_at' if 'created_at' in audit_columns else "''",
+                        }
+                        admin_expr = f'"{admin_column}"' if admin_column else '0'
+                        rows = source.execute(
+                            "SELECT id, " + admin_expr + " AS migrated_admin_id, action, "
+                            + optional['target_user_id'] + " AS target_user_id, "
+                            + optional['details'] + " AS details, "
+                            + optional['created_at'] + " AS created_at "
+                            + "FROM admin_audit_log WHERE action LIKE 'veltra_ai_%' ORDER BY id"
+                        ).fetchall()
+                        for row in rows:
+                            target.execute(
+                                'INSERT OR IGNORE INTO veltra_ai_admin_audit(id,admin_user_id,action,target_user_id,details,created_at) VALUES(?,?,?,?,?,?)',
+                                (int(row['id']), int(row['migrated_admin_id'] or 0), str(row['action'] or ''), row['target_user_id'], str(row['details'] or ''), str(row['created_at'] or '')),
+                            )
             finally: source.close()
             target.execute('INSERT INTO veltra_ai_core_migrations(migration_key,completed_at,details_json) VALUES(?,?,?)',(migration_key,int(time.time()),json.dumps(copied,ensure_ascii=False,sort_keys=True)))
             migration_performed=True
