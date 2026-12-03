@@ -20808,7 +20808,7 @@ def ensure_wallet_payment_schema():
 
 
 def ensure_user_security_schema():
-    """Add persistent account blocks and manager audit records without rebuilding existing tables."""
+    """Add persistent account blocks and migrate legacy audit tables additively."""
     with db() as con:
         con.execute("""CREATE TABLE IF NOT EXISTS user_blocks (
             user_id INTEGER PRIMARY KEY,
@@ -20820,22 +20820,56 @@ def ensure_user_security_schema():
         con.execute("CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked_by ON user_blocks(blocked_by)")
         con.execute("""CREATE TABLE IF NOT EXISTS admin_audit_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            admin_id INTEGER NOT NULL,
-            action TEXT NOT NULL,
+            admin_id INTEGER NOT NULL DEFAULT 0,
+            action TEXT NOT NULL DEFAULT '',
             target_user_id INTEGER,
             details TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL DEFAULT ''
         )""")
-        # Additive compatibility migration for databases created by older releases.
-        # Never rebuild or delete this table: preserve all existing audit records.
-        audit_columns = {row[1] for row in con.execute('PRAGMA table_info("admin_audit_log")').fetchall()}
-        if "admin_id" not in audit_columns:
-            con.execute("ALTER TABLE admin_audit_log ADD COLUMN admin_id INTEGER NOT NULL DEFAULT 0")
-            source_admin = next((name for name in ("admin_user_id", "actor_id", "created_by") if name in audit_columns), None)
-            if source_admin:
-                con.execute(f'UPDATE admin_audit_log SET admin_id = COALESCE("{source_admin}", 0)')
-        con.execute("CREATE INDEX IF NOT EXISTS idx_admin_audit_target ON admin_audit_log(target_user_id,id DESC)")
-        con.execute("CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(id DESC)")
+
+        # Older installations may already have admin_audit_log with only a
+        # subset of these columns. CREATE TABLE IF NOT EXISTS does not change
+        # an existing table, so inspect it and add each missing field in place.
+        # This is deliberately additive: existing rows and their IDs remain intact.
+        audit_columns = {
+            row[1] for row in con.execute('PRAGMA table_info("admin_audit_log")').fetchall()
+        }
+        if "id" not in audit_columns:
+            # All current readers paginate/order by this stable key. A missing id
+            # indicates a non-standard schema that must not be silently rewritten.
+            raise sqlite3.DatabaseError(
+                "admin_audit_log has no id column; refusing an unsafe automatic migration"
+            )
+
+        column_specs = {
+            "admin_id": ("INTEGER NOT NULL DEFAULT 0", ("admin_user_id", "actor_id", "created_by")),
+            "action": ("TEXT NOT NULL DEFAULT ''", ("action_type", "event_type", "event")),
+            "target_user_id": ("INTEGER", ("target_id", "user_id", "subject_user_id")),
+            "details": ("TEXT NOT NULL DEFAULT ''", ("description", "note", "metadata")),
+            "created_at": ("TEXT NOT NULL DEFAULT ''", ("timestamp", "created", "event_at")),
+        }
+        for column, (sql_type, aliases) in column_specs.items():
+            if column in audit_columns:
+                continue
+            con.execute(f'ALTER TABLE admin_audit_log ADD COLUMN "{column}" {sql_type}')
+            audit_columns.add(column)
+            source_column = next((name for name in aliases if name in audit_columns), None)
+            if source_column:
+                # Identifiers here come only from the fixed alias whitelist above.
+                con.execute(
+                    f'UPDATE admin_audit_log SET "{column}" = "{source_column}" '
+                    f'WHERE "{source_column}" IS NOT NULL'
+                )
+
+        # Build indexes only after the legacy table has the columns they need.
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_admin_audit_target "
+            "ON admin_audit_log(target_user_id,id DESC)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_admin_audit_created "
+            "ON admin_audit_log(id DESC)"
+        )
 
 
 def is_user_blocked(user_id):
