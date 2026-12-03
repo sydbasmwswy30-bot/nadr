@@ -16069,7 +16069,50 @@ def _miniapp_ensure_schema():
             active INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)""")
         con.execute("""CREATE TABLE IF NOT EXISTS miniapp_settings (
             setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+        # Checkout-session storage was referenced by wallet checkout and indexed
+        # during startup, but the table itself was absent from older releases.
+        # Create it before indexing, and add missing columns in-place for any
+        # partially initialized legacy table without deleting existing rows.
+        con.execute("""CREATE TABLE IF NOT EXISTS miniapp_checkout_sessions (
+            token TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            product_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            order_id INTEGER
+        )""")
+        checkout_columns = {
+            str(row[1]).lower()
+            for row in con.execute('PRAGMA table_info("miniapp_checkout_sessions")').fetchall()
+        }
+        checkout_additions = (
+            ("token", "TEXT"),
+            ("user_id", "INTEGER NOT NULL DEFAULT 0"),
+            ("product_id", "INTEGER"),
+            ("status", "TEXT NOT NULL DEFAULT 'pending'"),
+            ("created_at", "TEXT NOT NULL DEFAULT ''"),
+            ("order_id", "INTEGER"),
+        )
+        for checkout_column, checkout_type in checkout_additions:
+            if checkout_column not in checkout_columns:
+                con.execute(
+                    f'ALTER TABLE miniapp_checkout_sessions ADD COLUMN "{checkout_column}" {checkout_type}'
+                )
+        checkout_columns = {
+            str(row[1]).lower()
+            for row in con.execute('PRAGMA table_info("miniapp_checkout_sessions")').fetchall()
+        }
+        checkout_required = {"token", "user_id", "status", "created_at", "order_id"}
+        checkout_missing = sorted(checkout_required - checkout_columns)
+        if checkout_missing:
+            raise sqlite3.DatabaseError(
+                "miniapp_checkout_sessions migration missing columns: " + ", ".join(checkout_missing)
+            )
         con.execute("CREATE INDEX IF NOT EXISTS idx_miniapp_checkout_user ON miniapp_checkout_sessions(user_id,status,created_at)")
+        logger.info(
+            "Mini App checkout schema ready; columns=%s",
+            ",".join(sorted(checkout_columns)),
+        )
         con.execute("""CREATE TABLE IF NOT EXISTS miniapp_admin_roles (
             user_id INTEGER PRIMARY KEY, role TEXT NOT NULL, permissions_json TEXT NOT NULL DEFAULT '[]',
             active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
