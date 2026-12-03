@@ -6456,37 +6456,11 @@ def back_menu():
 
 
 # قفل عضویت اجباری کانال
-# برای کانال عمومی SEYED_CHANNEL_USERNAME را با @username واقعی تنظیم کنید.
-# برای کانال خصوصی، SEYED_CHANNEL_ID را با شناسه عددی -100... تنظیم کنید.
-# ربات باید در کانال عضو و Administrator باشد تا بررسی عضویت کاربران قابل اتکا باشد.
-CHANNEL_USERNAME = (os.getenv("SEYED_CHANNEL_USERNAME") or "@VeltraPremium").strip()
-CHANNEL_ID = (os.getenv("SEYED_CHANNEL_ID") or "").strip()
-CHANNEL_URL = (os.getenv("SEYED_CHANNEL_URL") or "").strip()
-
-
-def _channel_chat_target():
-    """Prefer the numeric Telegram channel ID for private channels."""
-    if CHANNEL_ID:
-        try:
-            return int(CHANNEL_ID)
-        except ValueError:
-            logger.error("SEYED_CHANNEL_ID must be a numeric Telegram chat ID (usually starts with -100)")
-            return CHANNEL_USERNAME
-    return CHANNEL_USERNAME
-
-
-def _channel_join_url():
-    if CHANNEL_URL.startswith("https://t.me/"):
-        return CHANNEL_URL
-    username = CHANNEL_USERNAME.strip().lstrip("@")
-    if username and not CHANNEL_ID:
-        return f"https://t.me/{username}"
-    return "https://t.me/"
-
+CHANNEL_USERNAME = '@VeltraPremium'
 
 def membership_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 عضویت در کانال", url=_channel_join_url(), style="primary")],
+        [InlineKeyboardButton("📢 عضویت در کانال", url="https://t.me/VeltraPremium", style="primary")],
         [InlineKeyboardButton("🔄 بررسی عضویت", callback_data="check_membership", style="success")],
     ])
 
@@ -6518,7 +6492,7 @@ async def is_channel_member(update, context):
             return result
 
     try:
-        m = await context.bot.get_chat_member(_channel_chat_target(), user_id)
+        m = await context.bot.get_chat_member(CHANNEL_USERNAME, user_id)
         result = (
             m.status in ("creator", "administrator", "member")
             or (
@@ -6529,7 +6503,7 @@ async def is_channel_member(update, context):
         _MEMBERSHIP_CACHE[user_id] = (result, time.monotonic())
         return result
     except Exception:
-        logger.warning("Channel membership check failed for target=%s user_id=%s. Verify channel username/ID and add this bot as a channel administrator.", _channel_chat_target(), user_id, exc_info=True)
+        logger.warning("Channel membership check failed for channel=%s user_id=%s; ensure bot is an administrator", CHANNEL_USERNAME, user_id, exc_info=True)
         _MEMBERSHIP_CACHE[user_id] = (None, time.monotonic())
         return None
 
@@ -6549,7 +6523,7 @@ async def require_channel_membership(update, context):
             )
         else:
             await message.reply_text(
-                f"🔒 برای استفاده از خدمات ربات، ابتدا عضو کانال شو:\n{_channel_join_url()}\n\nپس از عضویت، «بررسی عضویت» را بزن.",
+                "🔒 برای استفاده از خدمات ربات، ابتدا عضو کانال شو:\nhttps://t.me/VeltraPremium\n\nپس از عضویت، «بررسی عضویت» را بزن.",
                 reply_markup=membership_keyboard(),
             )
     return False
@@ -8264,7 +8238,7 @@ async def _callbacks_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         elif result is False:
             await query.edit_message_text(
-                f"🔒 برای استفاده از خدمات ربات، ابتدا عضو کانال شو:\n{_channel_join_url()}\n\nپس از عضویت، «بررسی عضویت» را بزن.",
+                "🔒 برای استفاده از خدمات ربات، ابتدا عضو کانال شو:\nhttps://t.me/VeltraPremium\n\nپس از عضویت، «بررسی عضویت» را بزن.",
                 reply_markup=membership_keyboard(),
             )
         else:
@@ -20807,9 +20781,125 @@ def ensure_wallet_payment_schema():
             WHERE NOT EXISTS(SELECT 1 FROM wallet_topup_status_history h WHERE h.topup_id=wt.id)""")
 
 
+def _ensure_admin_audit_log_schema(con):
+    """Migrate legacy admin audit tables additively before any reader/index uses them."""
+    con.execute("""CREATE TABLE IF NOT EXISTS admin_audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        admin_id INTEGER NOT NULL DEFAULT 0,
+        action TEXT NOT NULL DEFAULT '',
+        target_user_id INTEGER,
+        details TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT ''
+    )""")
+
+    table_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='admin_audit_log'"
+    ).fetchone()
+    table_sql = str(table_row[0] or '') if table_row else ''
+    without_rowid = 'WITHOUT ROWID' in table_sql.upper()
+
+    info = con.execute('PRAGMA table_info("admin_audit_log")').fetchall()
+    columns = {str(row[1]).lower(): str(row[1]) for row in info}
+    original_columns = dict(columns)
+    added_columns = []
+
+    # Some early installations used a hand-built audit table. Add the expected
+    # fields in place; do not drop, recreate, truncate, or copy over that table.
+    if 'id' not in columns:
+        if without_rowid:
+            raise sqlite3.DatabaseError(
+                "Legacy admin_audit_log is WITHOUT ROWID and has no id column; "
+                "automatic migration stopped to protect existing audit records."
+            )
+        con.execute('ALTER TABLE admin_audit_log ADD COLUMN "id" INTEGER')
+        columns['id'] = 'id'
+        added_columns.append('id')
+        con.execute('UPDATE admin_audit_log SET id=rowid WHERE id IS NULL')
+
+    column_specs = {
+        'admin_id': ("INTEGER NOT NULL DEFAULT 0", ('admin_user_id', 'actor_id', 'created_by', 'operator_id')),
+        'action': ("TEXT NOT NULL DEFAULT ''", ('action_type', 'event_type', 'event')),
+        'target_user_id': ("INTEGER", ('target_id', 'user_id', 'subject_user_id', 'customer_id')),
+        'details': ("TEXT NOT NULL DEFAULT ''", ('description', 'note', 'metadata')),
+        'created_at': ("TEXT NOT NULL DEFAULT ''", ('timestamp', 'created', 'event_at', 'created_on')),
+    }
+    for column, (sql_type, aliases) in column_specs.items():
+        if column in columns:
+            continue
+        con.execute(f'ALTER TABLE admin_audit_log ADD COLUMN "{column}" {sql_type}')
+        columns[column] = column
+        added_columns.append(column)
+        source_column = next(
+            (original_columns[alias.lower()] for alias in aliases if alias.lower() in original_columns),
+            None,
+        )
+        if source_column:
+            con.execute(
+                f'UPDATE admin_audit_log SET "{column}"="{source_column}" '
+                f'WHERE "{source_column}" IS NOT NULL'
+            )
+
+    # A legacy non-primary-key id column (or a newly added id column) needs a
+    # stable value for existing rows and for future inserts. rowid is available
+    # for ordinary SQLite tables and is not changed by this migration.
+    info = con.execute('PRAGMA table_info("admin_audit_log")').fetchall()
+    id_info = next((row for row in info if str(row[1]).lower() == 'id'), None)
+    id_is_primary = bool(id_info and int(id_info[5] or 0) > 0)
+    if not id_is_primary:
+        if without_rowid:
+            raise sqlite3.DatabaseError(
+                "Legacy admin_audit_log has no usable rowid-backed id; "
+                "automatic migration stopped to protect existing audit records."
+            )
+        con.execute('UPDATE admin_audit_log SET id=rowid WHERE id IS NULL')
+        con.execute("""CREATE TRIGGER IF NOT EXISTS trg_admin_audit_log_fill_id
+            AFTER INSERT ON admin_audit_log
+            WHEN NEW.id IS NULL
+            BEGIN
+                UPDATE admin_audit_log SET id=NEW.rowid WHERE rowid=NEW.rowid;
+            END""")
+
+    required = {'id', 'admin_id', 'action', 'target_user_id', 'details', 'created_at'}
+    final_columns = {
+        str(row[1]).lower()
+        for row in con.execute('PRAGMA table_info("admin_audit_log")').fetchall()
+    }
+    missing = sorted(required - final_columns)
+    if missing:
+        raise sqlite3.DatabaseError(
+            'admin_audit_log migration did not provide required columns: ' + ', '.join(missing)
+        )
+
+    def ensure_index(index_name, expected_columns):
+        existing = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (index_name,)
+        ).fetchone()
+        if existing:
+            actual_columns = tuple(
+                str(row[2]).lower()
+                for row in con.execute(f'PRAGMA index_info("{index_name}")').fetchall()
+            )
+            if actual_columns != tuple(expected_columns):
+                con.execute(f'DROP INDEX "{index_name}"')
+        con.execute(
+            f'CREATE INDEX IF NOT EXISTS "{index_name}" '
+            f'ON admin_audit_log({", ".join(expected_columns)})'
+        )
+
+    # Indexes are deliberately created only after all referenced columns exist.
+    ensure_index('idx_admin_audit_target', ('target_user_id', 'id'))
+    ensure_index('idx_admin_audit_created', ('id',))
+    logger.info(
+        "Admin audit schema ready; additive columns=%s; rows preserved=%s",
+        ','.join(added_columns) if added_columns else 'none',
+        con.execute('SELECT COUNT(*) FROM admin_audit_log').fetchone()[0],
+    )
+
+
 def ensure_user_security_schema():
-    """Add persistent account blocks and migrate legacy audit tables additively."""
+    """Add account blocks and safely upgrade legacy manager audit schemas."""
     with db() as con:
+        con.execute("BEGIN IMMEDIATE")
         con.execute("""CREATE TABLE IF NOT EXISTS user_blocks (
             user_id INTEGER PRIMARY KEY,
             blocked_by INTEGER NOT NULL,
@@ -20818,58 +20908,7 @@ def ensure_user_security_schema():
             updated_at TEXT NOT NULL
         )""")
         con.execute("CREATE INDEX IF NOT EXISTS idx_user_blocks_blocked_by ON user_blocks(blocked_by)")
-        con.execute("""CREATE TABLE IF NOT EXISTS admin_audit_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            admin_id INTEGER NOT NULL DEFAULT 0,
-            action TEXT NOT NULL DEFAULT '',
-            target_user_id INTEGER,
-            details TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT ''
-        )""")
-
-        # Older installations may already have admin_audit_log with only a
-        # subset of these columns. CREATE TABLE IF NOT EXISTS does not change
-        # an existing table, so inspect it and add each missing field in place.
-        # This is deliberately additive: existing rows and their IDs remain intact.
-        audit_columns = {
-            row[1] for row in con.execute('PRAGMA table_info("admin_audit_log")').fetchall()
-        }
-        if "id" not in audit_columns:
-            # All current readers paginate/order by this stable key. A missing id
-            # indicates a non-standard schema that must not be silently rewritten.
-            raise sqlite3.DatabaseError(
-                "admin_audit_log has no id column; refusing an unsafe automatic migration"
-            )
-
-        column_specs = {
-            "admin_id": ("INTEGER NOT NULL DEFAULT 0", ("admin_user_id", "actor_id", "created_by")),
-            "action": ("TEXT NOT NULL DEFAULT ''", ("action_type", "event_type", "event")),
-            "target_user_id": ("INTEGER", ("target_id", "user_id", "subject_user_id")),
-            "details": ("TEXT NOT NULL DEFAULT ''", ("description", "note", "metadata")),
-            "created_at": ("TEXT NOT NULL DEFAULT ''", ("timestamp", "created", "event_at")),
-        }
-        for column, (sql_type, aliases) in column_specs.items():
-            if column in audit_columns:
-                continue
-            con.execute(f'ALTER TABLE admin_audit_log ADD COLUMN "{column}" {sql_type}')
-            audit_columns.add(column)
-            source_column = next((name for name in aliases if name in audit_columns), None)
-            if source_column:
-                # Identifiers here come only from the fixed alias whitelist above.
-                con.execute(
-                    f'UPDATE admin_audit_log SET "{column}" = "{source_column}" '
-                    f'WHERE "{source_column}" IS NOT NULL'
-                )
-
-        # Build indexes only after the legacy table has the columns they need.
-        con.execute(
-            "CREATE INDEX IF NOT EXISTS idx_admin_audit_target "
-            "ON admin_audit_log(target_user_id,id DESC)"
-        )
-        con.execute(
-            "CREATE INDEX IF NOT EXISTS idx_admin_audit_created "
-            "ON admin_audit_log(id DESC)"
-        )
+        _ensure_admin_audit_log_schema(con)
 
 
 def is_user_blocked(user_id):
@@ -26189,6 +26228,10 @@ def initialize_storage():
     init_db()
     logger.info("Shop database initialization completed in %.3fs", time.perf_counter() - phase_started)
     phase_started = time.perf_counter()
+    # Upgrade legacy audit columns before VELTRA AI imports audit history from this DB.
+    ensure_user_security_schema()
+    logger.info("Legacy admin audit schema migration completed in %.3fs", time.perf_counter() - phase_started)
+    phase_started = time.perf_counter()
     global AI_DB_FILE
     ai_database_setting = (os.getenv("VELTRA_AI_DB_PATH") or "").strip()
     if not ai_database_setting and Path(__file__).resolve().parent == Path("/data/app"):
@@ -26237,7 +26280,6 @@ def initialize_storage():
     _veltra_ai_plan_ensure_schema()
     _veltra_ai_projects_ensure_schema()
     ensure_wallet_payment_schema()
-    ensure_user_security_schema()
     ensure_enhanced_features_schema()
     _ensure_rewards_security_schema()
     _miniapp_ensure_schema()
